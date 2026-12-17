@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { ChevronLeft, ChevronRight, ShoppingBag, Truck, Calendar, Sparkles, Scale, Info, CheckCircle2, CalendarDays, X, ZoomIn, HelpCircle, Loader2, RefreshCw } from 'lucide-react';
 import { Product } from '../types';
-import { getProducts, subscribeProducts, getProductStockForVersion, isProductSoldOut, isProductsLoaded, isFirestoreProductsLoaded, convertToSlug } from '../utils/products';
+import { getProducts, subscribeProducts, getProductStockForVersion, isProductSoldOut, isProductsLoaded, isFirestoreProductsLoaded, convertToSlug, getProductGalleryImages } from '../utils/products';
 
 interface ProductDetailPageProps {
   id: number | null;
@@ -9,6 +9,60 @@ interface ProductDetailPageProps {
   addToCart: (product: Product, quantity?: number, version?: string) => void;
   setCurrentPage: (page: string) => void;
 }
+
+interface ImageFingerprint {
+  ratio: number;
+  pixels: Uint8ClampedArray;
+}
+
+const computeDataImageFingerprint = (src: string): Promise<ImageFingerprint | null> => {
+  return new Promise((resolve) => {
+    if (!src || !src.startsWith('data:image/')) {
+      resolve(null);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          resolve(null);
+          return;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = 16;
+        canvas.height = 16;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, 16, 16);
+        const data = ctx.getImageData(0, 0, 16, 16).data;
+        resolve({ ratio: w / h, pixels: data });
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+};
+
+const areFingerprintsVisuallySame = (a: ImageFingerprint, b: ImageFingerprint): boolean => {
+  if (Math.abs(a.ratio - b.ratio) > 0.03) return false;
+  let totalDiff = 0;
+  const len = Math.min(a.pixels.length, b.pixels.length);
+  if (len === 0) return false;
+  for (let i = 0; i < len; i += 4) {
+    totalDiff += Math.abs(a.pixels[i] - b.pixels[i]);
+    totalDiff += Math.abs(a.pixels[i + 1] - b.pixels[i + 1]);
+    totalDiff += Math.abs(a.pixels[i + 2] - b.pixels[i + 2]);
+  }
+  const avgDiffPerChannel = totalDiff / ((len / 4) * 3);
+  return avgDiffPerChannel <= 4.5;
+};
 
 export default function ProductDetailPage({ id, slug, addToCart, setCurrentPage }: ProductDetailPageProps) {
   const [productsList, setProductsList] = useState<Product[]>(() => getProducts());
@@ -48,13 +102,71 @@ export default function ProductDetailPage({ id, slug, addToCart, setCurrentPage 
   // States of current variants selector
   const hasMultiTier = !!(product?.attribute1Name && Array.isArray(product?.attribute1Options) && product.attribute1Options.length > 0);
 
-  const [activeImage, setActiveImage] = useState(product?.image || '');
+  // Dedupe URLs & filter empty/null/undefined via shared gallery helper
+  const rawUniqueImages = useMemo(
+    () => getProductGalleryImages(product),
+    [product?.id, product?.image, product?.images]
+  );
+
+  const [allImages, setAllImages] = useState<string[]>(rawUniqueImages);
+
+  // Sync synchronously & also filter legacy double-compressed Base64 clones if present
+  useEffect(() => {
+    setAllImages(rawUniqueImages);
+
+    const dataUrlsCount = rawUniqueImages.filter(u => u.startsWith('data:image/')).length;
+    if (rawUniqueImages.length <= 1 || dataUrlsCount < 2) {
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      const fingerprints = await Promise.all(
+        rawUniqueImages.map(src => computeDataImageFingerprint(src))
+      );
+      if (cancelled) return;
+
+      const keptIndices: number[] = [];
+      for (let i = 0; i < rawUniqueImages.length; i++) {
+        const fp = fingerprints[i];
+        if (!fp) {
+          keptIndices.push(i);
+          continue;
+        }
+        const isClone = keptIndices.some(prevIdx => {
+          const prevFp = fingerprints[prevIdx];
+          return prevFp ? areFingerprintsVisuallySame(prevFp, fp) : false;
+        });
+        if (!isClone) {
+          keptIndices.push(i);
+        }
+      }
+
+      const deduped = keptIndices.map(idx => rawUniqueImages[idx]);
+      if (!cancelled && deduped.length !== rawUniqueImages.length) {
+        setAllImages(deduped);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [rawUniqueImages]);
+
+  const [activeImage, setActiveImage] = useState(rawUniqueImages[0] || '');
 
   // Lightbox Modal state for full resolution zoom
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState(0);
 
-  const allImages = [product?.image, ...(Array.isArray(product?.images) ? product.images : [])].filter(Boolean) as string[];
+  useEffect(() => {
+    if (allImages.length === 0) {
+      setActiveImage('');
+      return;
+    }
+    setActiveImage(prev => (prev && allImages.includes(prev) ? prev : allImages[0]));
+    setLightboxIndex(prev => (prev >= allImages.length ? 0 : prev));
+  }, [allImages]);
 
   // Keyboard navigation for Lightbox (Esc, Left arrow, Right arrow)
   useEffect(() => {
@@ -114,7 +226,7 @@ export default function ProductDetailPage({ id, slug, addToCart, setCurrentPage 
   // Reset selected options, active image, version, and quantity when product changes
   useEffect(() => {
     if (product) {
-      setActiveImage(product.image || '');
+      setActiveImage(rawUniqueImages[0] || product.image || '');
       const o1 = findFirstAvailableOpt1(product);
       setSelectedOpt1(o1);
       setSelectedOpt2(findFirstAvailableOpt2(product, o1));
@@ -159,7 +271,7 @@ export default function ProductDetailPage({ id, slug, addToCart, setCurrentPage 
   // Sync / Reset selections on ID change
   React.useEffect(() => {
     if (product) {
-      setActiveImage(product.image || '');
+      setActiveImage(rawUniqueImages[0] || product.image || '');
       const o1 = findFirstAvailableOpt1(product);
       setSelectedOpt1(o1);
       setSelectedOpt2(findFirstAvailableOpt2(product, o1));
@@ -322,7 +434,7 @@ export default function ProductDetailPage({ id, slug, addToCart, setCurrentPage 
             title="Bấm để xem ảnh kích thước đầy đủ (Full resolution/Zoom)"
           >
             <img 
-              src={activeImage || product.image} 
+              src={activeImage || allImages[0] || product.image} 
               alt={product.name} 
               className="w-full h-full object-cover rounded-xl transition-all duration-300 group-hover:scale-[1.02]"
               referrerPolicy="no-referrer"
@@ -333,33 +445,30 @@ export default function ProductDetailPage({ id, slug, addToCart, setCurrentPage 
             </div>
           </div>
 
-          {(() => {
-            if (allImages.length <= 1) return null;
-            return (
-              <div className="grid grid-cols-4 gap-3">
-                {allImages.map((img, i) => {
-                  const isActive = activeImage === img;
-                  return (
-                    <button
-                      key={i}
-                      type="button"
-                      onClick={() => setActiveImage(img)}
-                      onDoubleClick={() => {
-                        setLightboxIndex(i);
-                        setLightboxOpen(true);
-                      }}
-                      className={`border rounded-lg overflow-hidden aspect-square p-1 bg-white hover:border-blue-500 transition-colors cursor-zoom-in relative group ${
-                        isActive ? 'border-blue-500 ring-2 ring-blue-400 scale-[1.02]' : 'border-neutral-200 opacity-80 hover:opacity-100'
-                      }`}
-                      title="Bấm để chọn, đúp đúp hoặc bấm ảnh chính để phóng to"
-                    >
-                      <img src={img} className="w-full h-full object-cover rounded" alt={`Thumbnail ${i + 1}`} referrerPolicy="no-referrer" />
-                    </button>
-                  );
-                })}
-              </div>
-            );
-          })()}
+          {allImages.length > 1 && (
+            <div className="grid grid-cols-4 gap-3">
+              {allImages.map((img, i) => {
+                const isActive = activeImage === img;
+                return (
+                  <button
+                    key={`${i}-${img.slice(0, 32)}`}
+                    type="button"
+                    onClick={() => setActiveImage(img)}
+                    onDoubleClick={() => {
+                      setLightboxIndex(i);
+                      setLightboxOpen(true);
+                    }}
+                    className={`border rounded-lg overflow-hidden aspect-square p-1 bg-white hover:border-blue-500 transition-colors cursor-zoom-in relative group ${
+                      isActive ? 'border-blue-500 ring-2 ring-blue-400 scale-[1.02]' : 'border-neutral-200 opacity-80 hover:opacity-100'
+                    }`}
+                    title="Bấm để chọn, đúp hoặc bấm ảnh chính để phóng to"
+                  >
+                    <img src={img} className="w-full h-full object-cover rounded" alt={`Thumbnail ${i + 1}`} referrerPolicy="no-referrer" />
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Right: Rich configurator and settings */}
