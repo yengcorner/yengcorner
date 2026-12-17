@@ -83,6 +83,42 @@ export const isFirestoreProductsLoaded = (): boolean => {
   return isProductsInitialLoaded;
 };
 
+/**
+ * Chuẩn hóa, loại bỏ giá trị rỗng/null/undefined và lọc bỏ URL ảnh trùng lặp (giữ nguyên thứ tự xuất hiện đầu tiên).
+ */
+export function dedupeImageUrls(urls: unknown[]): string[] {
+  if (!Array.isArray(urls)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+
+  for (const item of urls) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed === 'null' || trimmed === 'undefined') continue;
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      result.push(trimmed);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Lấy danh sách ảnh hiển thị duy nhất cho trang chi tiết sản phẩm / gallery:
+ * - Gộp ảnh chính (product.image) và ảnh thư viện (product.images).
+ * - Loại bỏ các URL trùng lặp, rỗng/null/undefined.
+ * - Tuyệt đối KHÔNG tự động thêm hoặc lặp lại ảnh mặc định/ảnh chính để lấp đầy slot.
+ */
+export function getProductGalleryImages(product?: Pick<Product, 'image' | 'images'> | null): string[] {
+  if (!product) return [];
+  const rawList: unknown[] = [
+    product.image,
+    ...(Array.isArray(product.images) ? product.images : [])
+  ];
+  return dedupeImageUrls(rawList);
+}
+
 // Helper to sanitize product payload for lightweight storage caching (avoids QuotaExceededError)
 const sanitizeProductForStorage = (p: Product): any => {
   const sanitizeImg = (imgStr?: string) => {
@@ -309,54 +345,51 @@ export const saveProduct = async (product: Product): Promise<void> => {
     const existingInCache = cachedProducts.find(p => Number(p.id) === Number(product.id)) || {};
     const mergedProduct = { ...existingInCache, ...product };
     
-    // 📸 Chuẩn hóa, nén ảnh Base64 và đồng bộ trường ảnh chính (image) và mảng thư viện ảnh (images)
-    const galleryImgs = Array.isArray(mergedProduct.images)
-      ? mergedProduct.images.map(img => (typeof img === 'string' ? img.trim() : '')).filter(Boolean)
-      : [];
-    let primaryImg = (mergedProduct.image || '').trim();
-    if (!primaryImg && galleryImgs.length > 0) {
-      primaryImg = galleryImgs[0];
+    // 📸 Chuẩn hóa, nén ảnh Base64 (tối đa 1 lần mỗi ảnh gốc) và đồng bộ trường ảnh chính (image) và ảnh bổ sung (images)
+    const rawGalleryImgs = dedupeImageUrls(Array.isArray(mergedProduct.images) ? mergedProduct.images : []);
+    let rawPrimaryImg = typeof mergedProduct.image === 'string' ? mergedProduct.image.trim() : '';
+    if (!rawPrimaryImg && rawGalleryImgs.length > 0) {
+      rawPrimaryImg = rawGalleryImgs[0];
     }
-    if (!primaryImg && (existingInCache as any).image) {
-      primaryImg = String((existingInCache as any).image).trim();
+    if (!rawPrimaryImg && (existingInCache as any).image) {
+      rawPrimaryImg = String((existingInCache as any).image).trim();
     }
-    if (!primaryImg) {
-      primaryImg = "https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=800&q=80";
+    if (!rawPrimaryImg) {
+      rawPrimaryImg = "https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=800&q=80";
     }
 
-    // Tự động nén ảnh chính nếu là base64 để tối ưu Firestore
-    if (primaryImg.startsWith('data:image/')) {
-      try {
-        primaryImg = await compressImage(primaryImg, 800, 800, 0.7);
-      } catch (e) {
-        console.warn("Could not compress primaryImg:", e);
+    // Cache kết quả nén theo chuỗi ảnh gốc để không bao giờ nén lại 2 lần hoặc tạo bản sao lệch byte
+    const compressedCache = new Map<string, string>();
+    const compressOnce = async (imgStr: string): Promise<string> => {
+      if (!imgStr) return '';
+      if (compressedCache.has(imgStr)) {
+        return compressedCache.get(imgStr)!;
       }
-    }
+      let output = imgStr;
+      if (imgStr.startsWith('data:image/')) {
+        try {
+          output = await compressImage(imgStr, 800, 800, 0.7);
+        } catch (e) {
+          console.warn("Could not compress image:", e);
+        }
+      }
+      compressedCache.set(imgStr, output);
+      return output;
+    };
+
+    const primaryImg = await compressOnce(rawPrimaryImg);
     mergedProduct.image = primaryImg;
 
-    let finalImgs = [...galleryImgs];
-    if (primaryImg && !finalImgs.includes(primaryImg)) {
-      finalImgs.unshift(primaryImg);
-    }
-    if (finalImgs.length === 0) {
-      finalImgs = [primaryImg];
-    }
-
-    // Tự động nén từng ảnh thư viện nếu là base64
-    const compressedGallery: string[] = [];
-    for (const gImg of finalImgs) {
-      if (gImg.startsWith('data:image/')) {
-        try {
-          const comp = await compressImage(gImg, 800, 800, 0.7);
-          compressedGallery.push(comp);
-        } catch {
-          compressedGallery.push(gImg);
-        }
-      } else {
-        compressedGallery.push(gImg);
+    // Chỉ giữ các ảnh bổ sung thực sự khác ảnh chính và không trùng lặp nhau
+    const compressedGalleryRaw: string[] = [];
+    for (const gImg of rawGalleryImgs) {
+      if (gImg === rawPrimaryImg) continue;
+      const comp = await compressOnce(gImg);
+      if (comp && comp !== primaryImg) {
+        compressedGalleryRaw.push(comp);
       }
     }
-    mergedProduct.images = compressedGallery;
+    mergedProduct.images = dedupeImageUrls(compressedGalleryRaw);
 
     const hasGroup2 = !!(product.attribute2Name && product.attribute2Name.trim().length > 0 && Array.isArray(product.attribute2Options) && product.attribute2Options.length > 0);
     if (!hasGroup2) {
