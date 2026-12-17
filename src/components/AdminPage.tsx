@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import { OrderPayload, Product, CartItem, Coupon, VariantMatrixItem } from '../types';
 import { getOrders, updateOrderStatus, updateOrderStatusAndPaidAmount, updateOrderTrackingCode, updateOrderPaidAmount, updateBulkOrdersTracking, deleteOrder, resetOrdersToDefault, saveOrder, slugify, syncAllProductSpecificOrders, getCoupons, saveCoupon, deleteCoupon, saveAllCoupons, listenToOrders, generateUniqueOrderId, getOrdersFromLocalSync } from '../utils/orders';
-import { getProducts, saveProduct as saveAdminProduct, deleteProduct as deleteAdminProduct, resetProductsToDefault as resetAdminProducts, subscribeProducts, saveProductsToLocalStorage } from '../utils/products';
+import { getProducts, saveProduct as saveAdminProduct, deleteProduct as deleteAdminProduct, resetProductsToDefault as resetAdminProducts, subscribeProducts, saveProductsToLocalStorage, dedupeImageUrls } from '../utils/products';
 import { initAuth, googleSignIn, logout as googleLogout, db } from '../utils/googleAuth';
 import { collection, getDocs, doc, setDoc, getDoc } from 'firebase/firestore';
 export const dynamic = 'force-dynamic';
@@ -2167,7 +2167,10 @@ export default function AdminPage({ setCurrentPage }: AdminPageProps) {
   const handleOpenEditProduct = (prod: Product) => {
     setEditingProduct(prod);
     setNotifySubscribers(false);
-    setAdditionalImages(Array.isArray(prod.images) ? [...prod.images] : []);
+    const primaryTrimmed = typeof prod.image === 'string' ? prod.image.trim() : '';
+    const dedupedExtra = dedupeImageUrls(Array.isArray(prod.images) ? prod.images : [])
+      .filter(img => img !== primaryTrimmed);
+    setAdditionalImages(dedupedExtra);
     
     // Check if product has 2 tiers of classification
     const has2Tiers = !!(
@@ -2367,10 +2370,8 @@ export default function AdminPage({ setCurrentPage }: AdminPageProps) {
     const existingProduct = (products || []).find(p => Number(p?.id) === Number(targetId)) || editingProduct || null;
     const baseObject = existingProduct ? { ...existingProduct } : {};
 
-    // 📸 Chuẩn hóa và đồng bộ trường ảnh chính (image) và mảng thư viện ảnh (images)
-    const validGallery = (additionalImages || [])
-      .map(img => (typeof img === 'string' ? img.trim() : ''))
-      .filter(img => img.length > 0);
+    // 📸 Chuẩn hóa và đồng bộ trường ảnh chính (image) và mảng ảnh bổ sung (images) - không lặp ảnh chính
+    const validGallery = dedupeImageUrls(additionalImages || []);
 
     let primaryImage = (productForm.image || '').trim();
     if (!primaryImage && validGallery.length > 0) {
@@ -2383,13 +2384,7 @@ export default function AdminPage({ setCurrentPage }: AdminPageProps) {
       primaryImage = "https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=800&q=80";
     }
 
-    let finalGallery = [...validGallery];
-    if (primaryImage && !finalGallery.includes(primaryImage)) {
-      finalGallery.unshift(primaryImage);
-    }
-    if (finalGallery.length === 0) {
-      finalGallery = [primaryImage];
-    }
+    const finalGallery = validGallery.filter(img => img !== primaryImage);
 
     let currentVariants: any[] = [];
     let currentGroups: any[] = [];
@@ -5427,7 +5422,6 @@ function getColumnLetter(colIndex) {
                               if (event.target?.result) {
                                 const dataUrl = event.target.result as string;
                                 setProductForm(prev => ({ ...prev, image: dataUrl }));
-                                setAdditionalImages(prev => prev.includes(dataUrl) ? prev : [dataUrl, ...prev]);
                               }
                             };
                             reader.readAsDataURL(file);
@@ -5449,9 +5443,6 @@ function getColumnLetter(colIndex) {
                     onChange={(e) => {
                       const val = e.target.value;
                       setProductForm(prev => ({ ...prev, image: val }));
-                      if (val.trim()) {
-                        setAdditionalImages(prev => prev.includes(val.trim()) ? prev : [val.trim(), ...prev]);
-                      }
                     }}
                     placeholder="https://images.unsplash.com/photo-..."
                     className="w-full px-3 py-1.5 border border-neutral-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-400 bg-white font-mono text-[10.5px]"
@@ -5497,7 +5488,7 @@ function getColumnLetter(colIndex) {
                           const input = e.currentTarget;
                           const val = input.value.trim();
                           if (val) {
-                            setAdditionalImages(prev => prev.includes(val) ? prev : [...prev, val]);
+                            setAdditionalImages(prev => (prev.includes(val) || val === productForm.image?.trim()) ? prev : [...prev, val]);
                             setProductForm(prev => prev.image ? prev : { ...prev, image: val });
                             input.value = '';
                           }
@@ -5510,7 +5501,7 @@ function getColumnLetter(colIndex) {
                         const input = document.getElementById('new-additional-image-url') as HTMLInputElement;
                         const val = input?.value?.trim();
                         if (val) {
-                          setAdditionalImages(prev => prev.includes(val) ? prev : [...prev, val]);
+                          setAdditionalImages(prev => (prev.includes(val) || val === productForm.image?.trim()) ? prev : [...prev, val]);
                           setProductForm(prev => prev.image ? prev : { ...prev, image: val });
                           input.value = '';
                         }
@@ -5534,7 +5525,7 @@ function getColumnLetter(colIndex) {
                             reader.onload = (event) => {
                               if (event.target?.result) {
                                 const newImg = event.target!.result as string;
-                                setAdditionalImages(prev => prev.includes(newImg) ? prev : [...prev, newImg]);
+                                setAdditionalImages(prev => (prev.includes(newImg) || newImg === productForm.image?.trim()) ? prev : [...prev, newImg]);
                                 setProductForm(prev => prev.image ? prev : { ...prev, image: newImg });
                               }
                             };
